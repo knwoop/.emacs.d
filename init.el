@@ -293,6 +293,13 @@
 ;; LSP Mode
 ;; ============================================================================
 
+(defun my/lsp-deferred-unless-json ()
+  "Start lsp unless the buffer is a JSON mode.
+json-mode derives from js-mode, so js-mode-hook would otherwise start a
+JavaScript language server on JSON files."
+  (unless (derived-mode-p 'json-mode)
+    (lsp-deferred)))
+
 (leaf lsp-mode
   :ensure t
   :commands (lsp lsp-deferred)
@@ -301,7 +308,7 @@
          (typescript-ts-mode-hook . lsp-deferred)
          (tsx-ts-mode-hook     . lsp-deferred)
          (js-ts-mode-hook      . lsp-deferred)
-         (js-mode-hook         . lsp-deferred)
+         (js-mode-hook         . my/lsp-deferred-unless-json)
          (python-mode-hook     . lsp-deferred)
          (python-ts-mode-hook  . lsp-deferred)
          (rust-mode-hook       . lsp-deferred)
@@ -481,23 +488,59 @@
          (json-ts-mode-hook . add-node-modules-path)
          (json-mode-hook . add-node-modules-path)))
 
-;; lsp-biome — biome diagnostics & code actions.
-;; Not on MELPA; pulled from GitHub on first run (Emacs 29+).
-(when (and (fboundp 'package-vc-install)
-           (not (package-installed-p 'lsp-biome)))
-  (package-vc-install "https://github.com/cxa/lsp-biome"))
+;; ts-ls (typescript-language-server) is installed standalone via mise's
+;; `npm:' backend, which does NOT pull in the `typescript' package that
+;; provides tsserver -- and mise isolates each npm tool in its own dir, so
+;; ts-ls can't resolve a sibling global typescript via node module lookup.
+;; Worse, lsp-mode derives ts-ls's `tsserver.path' from `(:system "tsserver")',
+;; which now resolves to the mise *shim* (a launcher script, not the real
+;; .../typescript/lib/tsserver.js) and so fails ts-ls's validation -- which is
+;; why merely installing typescript globally is not enough.
+;;
+;; Point ts-ls at the real lib through `fallbackPath' instead: a project's own
+;; node_modules/typescript still wins (workspace version is tried before the
+;; fallback), and the invalid shim `:path' is ignored. This only covers buffers
+;; without a local install. Provide the global lib with `mise use -g npm:typescript'.
+(defun my/mise-typescript-tsserver-js ()
+  "Path to tsserver.js from the mise-managed global typescript, or nil."
+  (let ((latest (expand-file-name
+                 "~/.local/share/mise/installs/npm-typescript/latest/lib/node_modules/typescript/lib/tsserver.js")))
+    (or (and (file-exists-p latest) latest)
+        (car (last (file-expand-wildcards
+                    (expand-file-name
+                     "~/.local/share/mise/installs/npm-typescript/*/lib/node_modules/typescript/lib/tsserver.js")))))))
 
-(leaf lsp-biome
-  :when (package-installed-p 'lsp-biome)
-  :after lsp-mode
-  :require t
-  :config
-  ;; Run biome (and emmet-ls if present) alongside ts-ls so lsp-mode
-  ;; doesn't prompt the user to pick a single server.
+(with-eval-after-load 'lsp-javascript
+  (when-let ((tsserver-js (my/mise-typescript-tsserver-js)))
+    (setq lsp-clients-typescript-tsserver (list :fallbackPath tsserver-js))))
+
+;; oxlint: diagnostics / code actions via `oxlint --lsp'. lsp-mode has no
+;; built-in client, so register one that runs the project's own oxlint
+;; (node_modules/.bin) — it reads the nearest .oxlintrc.json. It runs as an
+;; add-on next to ts-ls, and only in projects that have oxlint installed.
+(defun my/oxlint-bin ()
+  "Path to the project's node_modules/.bin/oxlint above `default-directory', or nil."
+  (when-let ((root (locate-dominating-file default-directory "node_modules/.bin/oxlint")))
+    (expand-file-name "node_modules/.bin/oxlint" root)))
+
+(with-eval-after-load 'lsp-mode
+  (lsp-register-client
+   (make-lsp-client
+    :new-connection (lsp-stdio-connection
+                     (lambda () (list (my/oxlint-bin) "--lsp"))
+                     (lambda () (my/oxlint-bin)))
+    :activation-fn (lsp-activate-on "typescript" "typescriptreact"
+                                    "javascript" "javascriptreact")
+    :server-id 'oxlint
+    :priority -1
+    :add-on? t)))
+
+;; emmet-ls is a snippet expander, never a primary language server:
+;; run it as an add-on so lsp-mode doesn't prompt to pick one server.
+(with-eval-after-load 'lsp-emmet
   (require 'cl-lib)
-  (dolist (id '(biome emmet-ls))
-    (when-let ((c (gethash id lsp-clients)))
-      (setf (cl-struct-slot-value 'lsp--client 'add-on? c) t))))
+  (when-let ((c (gethash 'emmet-ls lsp-clients)))
+    (setf (cl-struct-slot-value 'lsp--client 'add-on? c) t)))
 
 ;; ----------------------------------------------------------------------------
 ;; Rust
@@ -568,8 +611,15 @@
 (leaf json-mode
   :ensure t
   :mode "\\.json\\'"
+  ;; oxlint / oxfmt configs allow comments (JSONC).
+  ("/\\.ox\\(lint\\|fmt\\)rc\\.json\\'" . jsonc-mode)
   :init
-  (setq js-indent-level 2))
+  (setq js-indent-level 2)
+  :config
+  ;; Loading json-mode pushes its own entries to the front of
+  ;; auto-mode-alist; move the JSONC entry back ahead of them.
+  (let ((entry '("/\\.ox\\(lint\\|fmt\\)rc\\.json\\'" . jsonc-mode)))
+    (setq auto-mode-alist (cons entry (delete entry auto-mode-alist)))))
 
 (leaf markdown-mode
   :ensure t
@@ -638,20 +688,30 @@
   :ensure t
   :hook (after-init-hook . apheleia-global-mode)
   :config
-  ;; Prettier / Biome
+  ;; Prettier / oxfmt
   (setf (alist-get 'prettier apheleia-formatters)
         '("npx" "prettier" "--stdin-filepath" filepath))
-  (setf (alist-get 'biome apheleia-formatters)
-        '("biome" "format" "--stdin-file-path" filepath))
+  ;; oxfmt resolves .oxfmtrc.json from --stdin-filepath (not the cwd), so
+  ;; the package's config is honored however Emacs spawns it.
+  ;; apheleia-npx runs the project's node_modules/.bin/oxfmt.
+  (setf (alist-get 'oxfmt apheleia-formatters)
+        '("apheleia-npx" "oxfmt" "--stdin-filepath" filepath))
+
+  (defun my/oxfmt-project-root ()
+    "Return the directory containing .oxfmtrc.json(c) above `default-directory'."
+    (locate-dominating-file
+     default-directory
+     (lambda (dir)
+       (or (file-exists-p (expand-file-name ".oxfmtrc.json" dir))
+           (file-exists-p (expand-file-name ".oxfmtrc.jsonc" dir))))))
 
   (defun my/js-ts-pick-formatter ()
-    "Use biome when the project has biome.json(c), otherwise prettier."
-    (when (locate-dominating-file
-           default-directory
-           (lambda (dir)
-             (or (file-exists-p (expand-file-name "biome.json" dir))
-                 (file-exists-p (expand-file-name "biome.jsonc" dir)))))
-      (setq-local apheleia-formatter '(biome))))
+    "Select oxfmt if the project has an oxfmt config, otherwise prettier."
+    (when (and (derived-mode-p 'typescript-ts-mode 'tsx-ts-mode
+                               'js-ts-mode 'js-mode
+                               'json-ts-mode 'json-mode)
+               (my/oxfmt-project-root))
+      (setq-local apheleia-formatter '(oxfmt))))
 
   (dolist (hook '(typescript-ts-mode-hook
                   tsx-ts-mode-hook
