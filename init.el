@@ -276,7 +276,9 @@
       (corfu-mode 1)))
   (add-hook 'minibuffer-setup-hook #'corfu-enable-in-minibuffer))
 
+;; Emacs 31 draws corfu's popup as a tty child frame natively.
 (leaf corfu-terminal
+  :unless (featurep 'tty-child-frames)
   :ensure t
   :after corfu
   :config
